@@ -287,12 +287,14 @@ const API_ORIGIN = 'https://mirage.offseq.com';
 const API_BASE = `${API_ORIGIN}/api/intel`;
 const DAYS = 1;
 
-// Proxies CORS em cascata. O primeiro que funcionar é usado.
+// Proxies CORS em cascata (ordem de preferência).
+// cors-anywhere e corsproxy.io foram removidos: o primeiro retorna 403 sem opt-in,
+// o segundo passou a exigir API key.
 const CORS_PROXIES = [
-    { name: 'direto',        build: url => url },
-    { name: 'corsproxy.io',  build: url => `https://corsproxy.io/?${encodeURIComponent(url)}` },
-    { name: 'allorigins',    build: url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}` },
-    { name: 'cors-anywhere', build: url => `https://cors-anywhere.herokuapp.com/${url}` }
+    { name: 'direto',    build: url => url },
+    { name: 'cors.dev',  build: url => `https://proxy.cors.dev/${url}` },
+    { name: 'codetabs',  build: url => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}` },
+    { name: 'allorigins', build: url => `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}` }
 ];
 
 let activeProxy = null;
@@ -308,19 +310,19 @@ let mapMarkers = [];
 // ============================================
 document.addEventListener('DOMContentLoaded', async () => {
     try {
-        // Descobre qual proxy funciona (testa só o summary primeiro)
-        const testUrl = `${API_BASE}/summary?days=${DAYS}`;
-        const probe = await fetchWithFallback(testUrl);
+        // 1) Sonda: descobre qual proxy funciona usando o endpoint summary
+        const probeUrl = `${API_BASE}/summary?days=${DAYS}`;
+        const probe = await fetchWithFallback(probeUrl);
         activeProxy = probe.proxy;
         document.getElementById('proxy-used').textContent = `Proxy: ${activeProxy}`;
 
-        // Agora busca todos os dados com o proxy já validado
+        // 2) Busca todos os endpoints em paralelo com o proxy validado
         const [summary, mapData, topCountries, topCves, recent] = await Promise.all([
-            fetchJSONVia(probe.proxy, `${API_BASE}/summary?days=${DAYS}`),
-            fetchJSONVia(probe.proxy, `${API_BASE}/map?days=${DAYS}&limit=200`),
-            fetchJSONVia(probe.proxy, `${API_BASE}/top/countries?days=${DAYS}&limit=10`),
-            fetchJSONVia(probe.proxy, `${API_BASE}/top/cves?days=${DAYS}&limit=8`),
-            fetchJSONVia(probe.proxy, `${API_BASE}/recent?days=${DAYS}&limit=30`)
+            fetchJSONVia(activeProxy, `${API_BASE}/summary?days=${DAYS}`),
+            fetchJSONVia(activeProxy, `${API_BASE}/map?days=${DAYS}&limit=200`),
+            fetchJSONVia(activeProxy, `${API_BASE}/top/countries?days=${DAYS}&limit=10`),
+            fetchJSONVia(activeProxy, `${API_BASE}/top/cves?days=${DAYS}&limit=8`),
+            fetchJSONVia(activeProxy, `${API_BASE}/recent?days=${DAYS}&limit=30`)
         ]);
 
         renderSummary(summary);
@@ -342,17 +344,16 @@ document.addEventListener('DOMContentLoaded', async () => {
             <strong>Não foi possível carregar os dados da API Mirage.</strong><br>
             Todos os proxies CORS falharam: <code>${escapeHtml(err.message)}</code><br><br>
             <strong>Como resolver:</strong><br>
-            1. Rode um servidor local na pasta do arquivo:<br>
-            &nbsp;&nbsp;<code>python -m http.server 8000</code><br>
-            &nbsp;&nbsp;e abra <code>http://localhost:8000/threat-panel.html</code><br>
-            2. Ou verifique sua conexão / bloqueador de anúncios.<br>
-            3. Ou acesse <a href="${API_BASE}/summary?days=1" target="_blank" style="color:#00ff41;">o endpoint direto</a> para confirmar que a API está no ar.
+            1. Verifique sua conexão / bloqueador de anúncios.<br>
+            2. Teste o endpoint direto: <a href="${API_BASE}/summary?days=1" target="_blank" style="color:#00ff41;">abrir summary</a>.<br>
+            3. Se o endpoint direto abrir no navegador mas o painel não, o proxy pode estar bloqueado na sua rede.<br>
+            4. Alternativa: rode um servidor local (<code>python -m http.server 8000</code>) e acesse via <code>localhost</code>.
         `;
     }
 });
 
 // ============================================
-// FETCH COM PROXY + TIMEOUT + RETRY
+// FETCH COM TIMEOUT
 // ============================================
 function fetchWithTimeout(url, timeoutMs = 15000) {
     const controller = new AbortController();
@@ -363,31 +364,24 @@ function fetchWithTimeout(url, timeoutMs = 15000) {
     }).finally(() => clearTimeout(id));
 }
 
-function buildProxiedUrl(proxy, url) {
-    return proxy.build(url);
-}
-
 // Testa proxies em cascata até um funcionar
 async function fetchWithFallback(url) {
     let lastError = null;
 
     for (const proxy of CORS_PROXIES) {
-        const proxied = buildProxiedUrl(proxy, url);
+        const proxied = proxy.build(url);
         try {
             const res = await fetchWithTimeout(proxied, 15000);
             if (!res.ok) {
-                // Tenta ler o corpo pra dar mensagem melhor
                 let body = '';
                 try { body = await res.text(); } catch (_) {}
                 throw new Error(`HTTP ${res.status} ${res.statusText} ${body.slice(0, 120)}`);
             }
             const text = await res.text();
-            // Valida que é JSON
             let json;
             try { json = JSON.parse(text); }
             catch (_) { throw new Error('Resposta não é JSON válido'); }
 
-            // Se a API retornou erro em JSON, propaga
             if (json && json.error) {
                 throw new Error(`API error: ${json.error}`);
             }
@@ -404,9 +398,9 @@ async function fetchWithFallback(url) {
 // Busca um endpoint específico usando um proxy já validado
 async function fetchJSONVia(proxyName, url) {
     const proxy = CORS_PROXIES.find(p => p.name === proxyName) || CORS_PROXIES[0];
-    const proxied = buildProxiedUrl(proxy, url);
+    const proxied = proxy.build(url);
     const res = await fetchWithTimeout(proxied, 15000);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
     const text = await res.text();
     return JSON.parse(text);
 }
@@ -451,7 +445,6 @@ function initMap(points) {
 }
 
 function drawMapPoints(points) {
-    // Limpa marcadores anteriores
     if (mapMarkers.length) {
         mapMarkers.forEach(m => map.removeLayer(m));
         mapMarkers = [];
@@ -540,7 +533,7 @@ function escapeHtml(s) {
 }
 
 // ============================================
-// ATUALIZAÇÃO PERIÓDICA (a cada 60s)
+// ATUALIZAÇÃO PERIÓDICA (60s)
 // ============================================
 setInterval(async () => {
     if (document.getElementById('content').style.display !== 'block') return;
